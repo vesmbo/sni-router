@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "alex.snirouter",
+  "name": "SNI Router",
+  "version": "0.1.0",
+  "author": "alex",
+  "description": "SNI DPI bypass router: status, cached domains and strategy test",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "SNI Router",
+    "description": "SNI DPI bypass router status and controls",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

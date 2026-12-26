@@ -1,0 +1,23 @@
+{
+  "name": "sni-router",
+  "version": "0.1.0-alpha.1",
+  "description": "Локальный умный SOCKS5-роутер direct/bypass для обхода SNI-DPI через ByeDPI + тестер стратегий",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "sni",
+    "dpi",
+    "byedpi",
+    "socks5",
+    "proxy",
+    "omarchy",
+    "quickshell"
+  ],
+  "bin": {
+    "sni-router": "./bin/sni-router.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/sni-router.mjs daemon",
+    "test": "node --test test/*.test.mjs"
+  }
+}
