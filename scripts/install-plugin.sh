@@ -3,9 +3,10 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-SRC="${PROJECT_DIR}/omarchy-plugin/alex.snirouter"
+SRC="${PROJECT_DIR}/omarchy-plugin/vesmbo.snirouter"
 DEST_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/omarchy/plugins"
-DEST="${DEST_DIR}/alex.snirouter"
+BACKUP_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/omarchy/plugin-backups"
+DEST="${DEST_DIR}/vesmbo.snirouter"
 
 if [[ ! -d "${SRC}" ]]; then
   echo "Ошибка: не найден ${SRC}" >&2
@@ -18,7 +19,8 @@ if [[ -e "${DEST}" || -L "${DEST}" ]]; then
   if diff -qr -- "${SRC}" "${DEST}" >/dev/null 2>&1; then
     echo "Плагин уже установлен и совпадает с репозиторием: ${DEST}"
   else
-    BACKUP="${DEST}.bak.$(date +%Y%m%d-%H%M%S)"
+    mkdir -p -- "${BACKUP_DIR}"
+    BACKUP="${BACKUP_DIR}/vesmbo.snirouter.bak.$(date +%Y%m%d-%H%M%S)"
     mv -- "${DEST}" "${BACKUP}"
     cp -a -- "${SRC}" "${DEST}"
     echo "Существующий плагин сохранён в ${BACKUP}"
@@ -30,9 +32,9 @@ else
 fi
 
 if command -v omarchy >/dev/null 2>&1; then
-  omarchy plugin validate "${DEST}" || true
-  if ! omarchy bar put alex.snirouter --after alex.vpn >/dev/null 2>&1; then
-    omarchy bar put alex.snirouter --section right >/dev/null 2>&1 || true
+  omarchy plugin validate "${DEST}"
+  if ! omarchy bar put vesmbo.snirouter --section right >/dev/null 2>&1; then
+    echo "Виджет не добавлен на бар автоматически; добавьте вручную: omarchy bar put vesmbo.snirouter --section right" >&2
   fi
   echo "Если виджет не появился на баре: omarchy restart shell"
 else

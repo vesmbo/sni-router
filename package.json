@@ -1,8 +1,11 @@
 {
   "name": "sni-router",
-  "version": "0.1.0-alpha.1",
-  "description": "Локальный умный SOCKS5-роутер direct/bypass для обхода SNI-DPI через ByeDPI + тестер стратегий",
+  "version": "0.2.0-alpha.1",
+  "description": "Локальный SOCKS5-роутер direct/bypass/antizapret для обхода SNI-DPI: ByeDPI, пул стратегий, Antizapret fallback, добавление сайтов в Antizapret и Chrome-расширение",
   "type": "module",
+  "engines": {
+    "node": ">=18.17"
+  },
   "license": "MIT",
   "keywords": [
     "sni",

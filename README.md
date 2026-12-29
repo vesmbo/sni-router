@@ -1,24 +1,40 @@
-# sni-router — альфа 0.1.0-alpha.1
+# sni-router — альфа 0.2.0-alpha.1
 
 > **Статус: ранняя альфа.** API, формат конфигурации и поведение могут меняться без обратной совместимости. Используйте на свой риск.
 
 Умный локальный SOCKS5-роутер для обхода SNI-DPI без VPN и без подмены сертификатов.
 
+## Что нового в 0.2.0-alpha.1
+
+- **Antizapret fallback**: после неудачи direct и ByeDPI роутер открывает соединение через HTTP CONNECT-прокси из PAC Antizapret; маршрут `antizapret` кэшируется и отображается в `/status`, CLI и GUI.
+- **Добавление сайтов в Antizapret**: `sni-router antizapret add <url|domain>` закрепляет корневой домен, сканирует HTML/CSS страницы и раскладывает CDN/статику по рабочим маршрутам direct / bypass (со стратегией) / antizapret.
+- **Chrome-расширение «Antizapret URL»**: контекстное меню и горячая клавиша `Alt+Shift+A` вызывают `POST /antizapret/add` с выбранным URL, ссылкой или вкладкой.
+- **Пул стратегий и проверка первого ответа**: роутер перебирает назначенную стратегию, все запущенные стратегии пула и default upstream; маршрут фиксируется и кэшируется только после первого ответа цели.
+- **Обновлённый GUI-плагин Omarchy** (`vesmbo.snirouter`, 0.2.1): статус Antizapret, форма добавления сайта, ручные режимы и причины маршрутов.
+
+
 Он слушает `127.0.0.1:1080`, смотрит SNI из TLS ClientHello (или `Host` у HTTP),
 сначала пробует подключиться **напрямую**, а если прямое соединение не получило
 ответ за `directProbeTimeoutMs` (по умолчанию 600 мс) — отправляет тот же
-буферизованный ClientHello через **ByeDPI (`ciadpi`)**. Решение запоминается для
-домена на `cacheTtlSeconds` (30 минут), чтобы не платить задержкой на каждом
-соединении.
+буферизованный ClientHello через **ByeDPI (`ciadpi`)**: назначенную для домена
+стратегию, затем остальные запущенные стратегии пула и default upstream. Маршрут
+считается рабочим только после первого ответа цели; если ByeDPI не смог
+подключиться или не получил ответ, роутер пробует **Antizapret fallback** —
+HTTP CONNECT-прокси из загружаемого PAC-файла (для доменов, которые не проходят
+по IP). Решение запоминается для домена на `cacheTtlSeconds` (30 минут), чтобы
+не платить задержкой на каждом соединении.
 
 Дополнительно поднимается локальный HTTP-сервер `127.0.0.1:8765`:
 
 - `/proxy.pac` — готовый PAC для Chrome/Firefox;
 - `/health` — проверка живости;
 - `/status` — состояние роутера, кэш доменов и последние подключения;
-- `POST /mode` — закрепить домен (`auto`, `direct`, `bypass`);
+- `POST /mode` — закрепить домен (`auto`, `direct`, `bypass`, `antizapret`);
 - `POST /recheck` — сбросить кэш домена;
-- `GET /strategies`, `POST /strategy` — список стратегий и применение выбранной с перезапуском `ciadpi`.
+- `GET /strategies`, `POST /strategy` — список стратегий и применение выбранной с перезапуском `ciadpi`;
+- `GET /strategy-state`, `POST /strategy-check` — состояние пула стратегий и внеочередная проверка стратегий по доменам;
+- `GET /antizapret`, `POST /antizapret/refresh` — состояние Antizapret fallback и принудительное обновление PAC;
+- `POST /antizapret/add` — проверить URL/домен через Antizapret, закрепить его и разложить зависимые CDN/статику по рабочим маршрутам (используется Chrome-расширением и CLI).
 
 ByeDPI-стратегию можно подбирать встроенным тестером: он запускает `ciadpi` на
 временном порту, проверяет домены настоящим HTTPS через SOCKS5 и сортирует
@@ -37,9 +53,12 @@ Chrome / curl / yt-dlp
         ├─ читает SNI / HTTP Host, буферизует первый запрос
         ├─ пробует DIRECT (таймаут 600 мс)
         │     └─ успех → relay, домен → cache=direct
-        └─ таймаут/ошибка → SOCKS5 к ciadpi 127.0.0.1:18081
-              └─ ciadpi (ByeDPI) ---> целевой сервер
-                    домен → cache=bypass
+        ├─ таймаут/ошибка → ByeDPI (ciadpi): стратегия домена → пул → default
+        │     ├─ проверка первого ответа; успех → relay, домен → cache=bypass
+        │     └─ ошибка/нет ответа → следующий кандидат
+        └─ ошибка ByeDPI → HTTP CONNECT прокси из PAC Antizapret
+              └─ Antizapret fallback ---> целевой сервер
+                    домен → cache=antizapret
 ```
 
 Никакого MITM, расшифровки трафика и установки сертификатов нет: роутер
@@ -47,9 +66,24 @@ Chrome / curl / yt-dlp
 
 ---
 
-## Быстрый старт
+## Установка и быстрый старт
 
-### 1. ByeDPI (`ciadpi`)
+### 1. Размещение репозитория
+
+В примерах ниже каталог репозитория обозначается абстрактным путём
+`$SNI_ROUTER_DIR` — каталог, в который клонирован или скопирован репозиторий.
+Задайте его в текущей оболочке:
+
+```bash
+export SNI_ROUTER_DIR=/path/to/sni-router
+git clone https://github.com/vesmbo/sni-router.git "$SNI_ROUTER_DIR"
+```
+
+Если репозиторий уже скачан, замените `/path/to/sni-router` на фактический путь.
+При открытии нового терминала переменную нужно задать снова. Требования:
+Node.js 18.17+, `ciadpi` (ByeDPI), а для автозапуска — systemd.
+
+### 2. ByeDPI (`ciadpi`)
 
 `ciadpi` — статический бинарник, лицензия MIT. Рекомендуемое место:
 
@@ -60,8 +94,8 @@ Chrome / curl / yt-dlp
 Установка:
 
 ```bash
-yay -S --needed byedpi
-# или скачать release hufrea/byedpi и положить бинарник как ~/.local/bin/ciadpi
+# установите пакет byedpi штатным пакетным менеджером вашего дистрибутива
+# или скачайте release hufrea/byedpi и положите бинарник как ~/.local/bin/ciadpi
 ```
 
 Проверка: `~/.local/bin/ciadpi -v` → `17.3`.
@@ -70,11 +104,10 @@ yay -S --needed byedpi
 можно указать имя `ciadpi` (если оно есть в `PATH`) или путь, например
 `~/.local/bin/ciadpi`.
 
-### 2. Запуск демона вручную
+### 3. Запуск демона вручную
 
 ```bash
-cd ~/opencode_workflow/sni-router
-node bin/sni-router.mjs daemon
+node "$SNI_ROUTER_DIR/bin/sni-router.mjs" daemon
 ```
 
 Демон поднимет:
@@ -86,11 +119,10 @@ node bin/sni-router.mjs daemon
 
 Остановка: `Ctrl+C`. Логи идут в stdout/stderr.
 
-### 3. Установка как пользовательский сервис systemd
+### 4. Установка как пользовательский сервис systemd
 
 ```bash
-cd ~/opencode_workflow/sni-router
-./scripts/install.sh
+"$SNI_ROUTER_DIR/scripts/install.sh"
 ```
 
 Скрипт создаст:
@@ -103,8 +135,8 @@ cd ~/opencode_workflow/sni-router
 Полезные варианты:
 
 ```bash
-./scripts/install.sh --no-start   # установить юнит, но не запускать
-./scripts/install.sh --uninstall  # остановить, удалить юнит и симлинк
+"$SNI_ROUTER_DIR/scripts/install.sh" --no-start   # установить юнит, но не запускать
+"$SNI_ROUTER_DIR/scripts/install.sh" --uninstall  # остановить, удалить юнит и симлинк
 ```
 
 Управление:
@@ -116,8 +148,9 @@ systemctl --user restart sni-router
 ```
 
 Сервис пользовательский, поэтому запускается при входе пользователя в сессию
-(в Omarchy/Hyprland это штатно). Если нужен старт до входа — отдельно
-включается `loginctl enable-linger alex` (не требуется для обычной работы).
+(в большинстве графических сессий это штатно). Если нужен старт до входа —
+отдельно включается `loginctl enable-linger "$USER"` (не требуется для обычной
+работы).
 
 ---
 
@@ -180,9 +213,9 @@ Chrome можно направить на PAC через флаги запуск
      --disable-quic \
      --force-webrtc-ip-handling-policy=disable_non_proxied_udp
    ```
-2. Либо отключить/удалить YBoost в основном профиле и прописать три флага в
-   `~/.config/chrome-flags.conf` (вручную, осознанно; скрипт установки этого не
-   делает).
+2. Либо отключить/удалить YBoost в основном профиле и добавить три флага в
+   ярлык или скрипт запуска Chrome вашей системы (вручную, осознанно; скрипт
+   установки этого не делает).
 
 Для Firefox можно указать PAC URL в настройках прокси (автоматическая
 конфигурация) либо использовать SOCKS5 `127.0.0.1:1080` с удалённым DNS.
@@ -194,7 +227,7 @@ Chrome можно направить на PAC через флаги запуск
 Плагин Omarchy Shell (Quickshell / Qt Quick QML). Исходники лежат в репозитории:
 
 ```text
-omarchy-plugin/alex.snirouter/
+omarchy-plugin/vesmbo.snirouter/
 ├── manifest.json
 ├── Panel.qml
 └── i18n/{en,ru}.json
@@ -203,12 +236,12 @@ omarchy-plugin/alex.snirouter/
 Установка в домашний каталог Omarchy:
 
 ```bash
-./scripts/install-plugin.sh
+"$SNI_ROUTER_DIR/scripts/install-plugin.sh"
 # или вручную:
-cp -a omarchy-plugin/alex.snirouter ~/.config/omarchy/plugins/
-omarchy plugin validate ~/.config/omarchy/plugins/alex.snirouter
+cp -a "$SNI_ROUTER_DIR/omarchy-plugin/vesmbo.snirouter" ~/.config/omarchy/plugins/
+omarchy plugin validate ~/.config/omarchy/plugins/vesmbo.snirouter
 omarchy restart shell
-omarchy bar put alex.snirouter --after alex.vpn
+omarchy bar put vesmbo.snirouter --section right
 ```
 
 Значок — глиф Nerd Font `md-router_network` (󱂇); при работающем демоне он
@@ -220,74 +253,144 @@ omarchy bar put alex.snirouter --after alex.vpn
 - статистика: direct, bypass, fallbacks, errors, active;
 - состояние ByeDPI (`upstream`, слушает / не слушает, pid, управляемый /
   внешний) и текущий профиль `profileArgs`;
-- кэш доменов (список с прокруткой; видны 4 строки): причина, задержка и TTL;
-  для каждого домена кнопки **Авто / Напрямую / В обход** — вызывают
-  `POST /mode` и сразу обновляют состояние;
-- **Тест стратегий**: кнопка «Тест YouTube» запускает
-  `sni-router test --group youtube --json --timeout 3 --delay 300` в фоне,
-  показывает лучшую стратегию и топ-2 результатов; кнопка «Применить лучшую»
-  вызывает `POST /strategy` (перезапускает `ciadpi` с новым профилем).
+- кэш доменов (список с прокруткой; видны 4 строки): автоматически выбранный
+  маршрут, причина, задержка и TTL; ручной выбор режимов убран — при
+  необходимости режим задаётся CLI `sni-router set <domain> <mode>`;
+- **Добавить в Antizapret**: поле URL/домена и кнопка «Добавить» вызывают
+  `POST /antizapret/add`; плагин показывает проверку корня через Antizapret и
+  маршруты зависимых CDN/статики (direct / bypass со стратегией / antizapret
+  или ошибку, если ресурс не загрузился ни одним маршрутом).
 
 Если демон остановлен, попап показывает подсказку, как его запустить
-(`sni-router daemon` или `./scripts/install.sh`). Период опроса `/status`:
+(`sni-router daemon` или `"$SNI_ROUTER_DIR/scripts/install.sh"`). Период опроса `/status`:
 3 с при открытом попапе и 15 с в фоне.
 
-Плагин ожидает демон на `http://127.0.0.1:8765` и проект в каталоге
-`~/opencode_workflow/sni-router` (константы `apiBase` и `projectDir` в начале
-`Panel.qml`; их можно переопределить переменными окружения
-`SNI_ROUTER_API_BASE` и `SNI_ROUTER_PROJECT_DIR`). После изменения плагина:
+Плагин ожидает демон на `http://127.0.0.1:8765` (константа `apiBase` в начале
+`Panel.qml`; её можно переопределить переменной окружения
+`SNI_ROUTER_API_BASE`). После изменения плагина:
 
 ```bash
-omarchy plugin validate ~/.config/omarchy/plugins/alex.snirouter
+omarchy plugin validate ~/.config/omarchy/plugins/vesmbo.snirouter
 omarchy restart shell
-omarchy bar put alex.snirouter --after alex.vpn   # если ещё не на баре
+omarchy bar put vesmbo.snirouter --section right   # если ещё не на баре
 ```
 
-Для работы кнопок «Применить лучшую» и режимов доменов демон должен быть
-запущен. Тестер стратегий работает и при остановленном демоне (он сам поднимает
-временные `ciadpi` на свободных портах).
+Для работы формы «Добавить в Antizapret» демон должен быть запущен. Тестер стратегий из плагина убран — распределением зависимых доменов
+занимается автоматический воркфлоу `POST /antizapret/add`.
 
 ---
 
 ## Команды CLI
 
 После установки `sni-router` доступен в `~/.local/bin`; без установки —
-`node bin/sni-router.mjs <команда>`.
+`node "$SNI_ROUTER_DIR/bin/sni-router.mjs" <команда>`.
 
 | Команда | Назначение |
 | --- | --- |
 | `sni-router daemon [--no-manage]` | Запустить SOCKS5-роутер, HTTP API/PAC и управляемый `ciadpi`. `--no-manage`: не запускать `ciadpi`, использовать уже слушающий upstream. |
 | `sni-router test [--domains a,b \| --group youtube] [--strategies a,b] [--timeout 4] [--delay 500] [--requests 1] [--ciadpi PATH] [--apply-best] [--json]` | Подобрать стратегию ByeDPI. Результат сохраняется в `~/.config/sni-router/last-test.json`; `--apply-best` записывает args лучшей стратегии в конфиг. |
 | `sni-router status [--json]` | Показать состояние демона, статистику, кэш доменов и последние подключения. |
-| `sni-router set <domain> <auto\|direct\|bypass>` | Закрепить правило: `bypass` — всегда через ByeDPI, `direct` — всегда напрямую, `auto` — снять закрепление и сбросить кэш. Работает и при остановленном демоне (сохраняет в конфиг). |
+| `sni-router set <domain> <auto\|direct\|bypass\|antizapret>` | Закрепить правило: `bypass` — всегда через ByeDPI, `direct` — всегда напрямую, `antizapret` — всегда через HTTP-прокси Antizapret, `auto` — снять закрепление и сбросить кэш. Работает и при остановленном демоне (сохраняет в конфиг). |
 | `sni-router recheck [domain]` | Сбросить кэш домена (или всего кэша), чтобы перепроверить direct. |
+| `sni-router antizapret [status\|refresh] [--json]` | Показать состояние Antizapret fallback или принудительно обновить прокси из PAC. |
+| `sni-router antizapret add <url\|domain>... [--no-scan] [--json]` | Проверить URL через Antizapret, закрепить его и разложить зависимые CDN/статику (HTML/CSS) по рабочим маршрутам direct/bypass/antizapret. `--no-scan` — проверить и закрепить только указанные домены. |
 | `sni-router pac [--url]` | Показать URL и содержимое `proxy.pac`. |
 | `sni-router config` | Показать путь и текущий JSON конфигурации. |
 | `sni-router --version`, `sni-router --help` | Версия и справка. |
+
+Команда `daemon` также доступна под алиасом `run`.
+
+### Быстрое добавление доменов в Antizapret
+
+```bash
+# закрепить rutor.info и собрать CDN/статику со страницы https://rutor.info/top
+sni-router antizapret add https://rutor.info/top
+
+# только закрепить домен без сканирования страницы
+sni-router antizapret add rutor.info --no-scan
+
+# несколько целей и машиночитаемый вывод
+sni-router antizapret add https://rutor.info/top https://example.org --json
+```
+
+Воркфлоу (работает при запущенном демоне; без него сохраняется только корень
+в `config.json` с предупреждением):
+
+1. Целевой URL сначала реально загружается через Antizapret. Если проверка не
+   прошла, домен не закрепляется и команда возвращает понятную ошибку.
+2. Корневой домен закрепляется в `antizapretDomains`.
+3. Страница загружается через SOCKS5 демона; из HTML (`src`/`srcset`/`data-*`,
+   `<link>`, `og:image`/`twitter:image`, встроенные стили) и подключённых CSS
+   (`url()`, `@import`) собираются домены сторонних CDN/статики. Лимиты — 50
+   доменов и 6 CSS-файлов; домены корня и его поддомены, IP и локальные адреса
+   пропускаются.
+4. Каждый зависимый домен проверяется по реальному URL ресурса: сначала
+   `direct`, затем `bypass` (назначенная стратегия и уже запущенные стратегии
+   пула, параллельно), затем `antizapret`. Выбирается первый рабочий маршрут:
+   `direct` → режим `auto`; `bypass` → стратегия сохраняется в
+   `strategy-state.json` и домен закрепляется в `bypassDomains`; `antizapret` →
+   `antizapretDomains`. Если ничего не загрузило ресурс, домен остаётся в
+   `auto`, а ошибка попадает в отчёт.
+5. В результате и уведомлении расширения показываются проверка корня и
+   маршрут/стратегия каждого зависимого домена.
+
+### Chrome: «Добавить в антизапрет»
+
+Расширение `chrome-extension/` вызывает `POST http://127.0.0.1:8765/antizapret/add`:
+проверяет загрузку URL через Antizapret, закрепляет корневой домен, сканирует
+страницу и раскладывает зависимые CDN/статику по рабочим маршрутам, а результат
+показывает уведомлением или в окне расширения.
+
+- **Контекстное меню страницы**: пункт **«Добавить в антизапрет»** для
+  выделенного текста, ссылки или фона страницы.
+- **Кнопка на панели Chrome**: открывает окно с полем URL. При открытии оно
+  подставляет URL из буфера обмена (если там ссылка) или адрес текущей вкладки;
+  можно изменить и нажать «Добавить в антизапрет».
+- **Горячая клавиша `Alt+Shift+A`**: сразу добавляет URL текущей вкладки.
+
+Важное ограничение Chrome: расширения **не могут** добавлять свои пункты в
+контекстное меню адресной строки (omnibox). Поэтому для URL, выделенного в
+адресной строке, используйте кнопку расширения (URL читается из буфера обмена
+после `Ctrl+C`) или горячую клавишу для текущей вкладки.
+
+Сборка и установка (Chrome игнорирует `--load-extension`, поэтому используется
+managed policy):
+
+```bash
+"$SNI_ROUTER_DIR/scripts/install-chrome-extension.sh"
+```
+
+Скрипт собирает подписанный CRX в `~/.config/sni-router-chrome-extension/`
+и устанавливает объединённую политику
+`/etc/opt/chrome/policies/managed/zz-sni-router-antizapret.json`, сохраняя
+`ExtensionSettings` остальных расширений.
+`--no-policy` собирает CRX без установки системной политики. После установки
+политика применяется командой `google-chrome-stable --refresh-platform-policy`;
+если пункт меню не появился — перезапустите Chrome.
 
 ### Тестер стратегий
 
 ```bash
 # группа YouTube (www.youtube.com, m.youtube.com, i.ytimg.com, redirector.googlevideo.com)
-node bin/sni-router.mjs test --group youtube --timeout 3 --delay 300
+node "$SNI_ROUTER_DIR/bin/sni-router.mjs" test --group youtube --timeout 3 --delay 300
 
 # все основные домены
-node bin/sni-router.mjs test --group all --timeout 3 --delay 300
+node "$SNI_ROUTER_DIR/bin/sni-router.mjs" test --group all --timeout 3 --delay 300
 
 # только одна стратегия, чтобы быстро проверить сеть
-node bin/sni-router.mjs test --domains google.com --strategies oob1-tlsrec-neg5se --timeout 4 --delay 200
+node "$SNI_ROUTER_DIR/bin/sni-router.mjs" test --domains google.com --strategies oob1-tlsrec-neg5se --timeout 4 --delay 200
 
 # применить лучшую найденную стратегию в конфиг
-node bin/sni-router.mjs test --group youtube --apply-best
+node "$SNI_ROUTER_DIR/bin/sni-router.mjs" test --group youtube --apply-best
 ```
 
 Тестер запускает `ciadpi` на свободном локальном порту для каждой стратегии,
 ждёт `delay` мс, проверяет HTTPS-запросом через SOCKS5 каждый домен и вычисляет
 `successCount/total`, медиану TLS и полного времени. Изменение профиля в
 конфиге требует перезапуска демона (`systemctl --user restart sni-router` или
-перезапуск `node bin/sni-router.mjs daemon`).
+перезапуск `node "$SNI_ROUTER_DIR/bin/sni-router.mjs" daemon`).
 
-В этой машине полный перебор дал рабочую стратегию **4/4**:
+Пример результата полного перебора — рабочая стратегия **4/4**:
 
 ```text
 --oob 1 --tlsrec -5+se
@@ -316,12 +419,32 @@ node bin/sni-router.mjs test --group youtube --apply-best
   "cacheTtlSeconds": 1800,             // TTL решения в кэше доменов
   "bypassDomains": [],                 // всегда через ByeDPI (суффиксы доменов)
   "directDomains": [],                 // всегда напрямую (суффиксы доменов)
+  "antizapretDomains": [],             // всегда через Antizapret fallback (суффиксы доменов)
   "byedpi": {
-    "bin": "~/.local/bin/ciadpi",
+    "bin": "ciadpi",                   // или абсолютный путь, ~ раскрывается
     "upstream": "127.0.0.1:18081",
     "manage": true,                    // false: не спавнить ciadpi, использовать внешний
-    "profileArgs": ["--oob", "1", "--tlsrec", "-5+se"],
-    "startupDelayMs": 250
+    "profileArgs": ["--oob", "1", "--tlsrec", "-5+se"]
+  },
+  "strategyCheck": {                   // автоподбор стратегии ByeDPI для bypass-доменов
+    "enabled": true,
+    "intervalSeconds": 3600,
+    "initialDelaySeconds": 30,
+    "timeoutMs": 4000,
+    "requests": 1,
+    "delayMs": 300,
+    "maxDomains": 8
+  },
+  "strategyPool": {
+    "host": "127.0.0.1",
+    "basePort": 18100
+  },
+  "antizapret": {
+    "enabled": true,                   // дополнительный fallback для доменов, не проходящих по IP
+    "pacUrl": "https://e.cen.rodeo:8443/proxy.pac",
+    "refreshSeconds": 21600,           // период обновления PAC
+    "timeoutMs": 8000,
+    "userAgent": "Mozilla/5.0 ..."
   },
   "strategies": [
     { "name": "oob1-tlsrec-neg5se", "args": ["--oob", "1", "--tlsrec", "-5+se"] }
@@ -362,6 +485,10 @@ curl -fsS -X POST http://127.0.0.1:8765/mode \
 curl -fsS -X POST http://127.0.0.1:8765/recheck \
   -H 'Content-Type: application/json' \
   -d '{"domain":"www.youtube.com"}'
+
+# состояние Antizapret и обновление PAC
+curl -fsS http://127.0.0.1:8765/antizapret | jq .
+curl -fsS -X POST http://127.0.0.1:8765/antizapret/refresh | jq .
 ```
 
 API слушает только `127.0.0.1` и не имеет аутентификации — не публикуйте его
@@ -378,22 +505,24 @@ API слушает только `127.0.0.1` и не имеет аутентиф�
   Медленное, но формально рабочее соединение (throttling) пока не распознаётся
   по скорости — для таких доменов можно вручную `sni-router set <domain> bypass`.
 - Кэш доменов хранится в памяти и теряется при перезапуске демона. Ручные
-  правила (`bypassDomains`/`directDomains`) сохраняются в `config.json`.
+  правила (`bypassDomains`/`directDomains`/`antizapretDomains`) сохраняются в `config.json`.
 - Нет ECH-обхода: при ECH SNI может быть скрыт, тогда решение принимается по
   адресу из SOCKS5.
 - SOCKS5-роутер не аутентифицирует клиентов, поэтому слушает только loopback.
-- Один управляемый профиль `ciadpi` на все bypass-домены; мультипрофили и
-  автоподбор по скорости — в следующих версиях.
-- GUI реализован как bar-widget Omarchy (`alex.snirouter`) со статусом, кэшем
-  доменов, переключением режимов и запуском теста YouTube. В GUI пока
-  фиксированы группа `youtube`, timeout 3 с и delay 300 мс; произвольные
-  домены/стратегии/таймауты доступны в CLI `sni-router test`.
+- Для bypass-доменов используется базовый профиль `profileArgs` и пул
+  стратегий (`strategyPool`), запускаемый `strategyCheck`; автоподбор по
+  скорости для каждого соединения — в следующих версиях.
+- GUI реализован как bar-widget Omarchy (`vesmbo.snirouter`) со статусом, кэшем
+  доменов и формой «Добавить в Antizapret»; переключение режимов, тест и
+  подбор стратегий выполняются через CLI `sni-router test` и автоматический
+  воркфлоу `POST /antizapret/add`.
 
 ---
 
 ## Тесты и разработка
 
 ```bash
+cd "$SNI_ROUTER_DIR"
 node --test test/*.test.mjs
 ```
 
@@ -403,9 +532,13 @@ node --test test/*.test.mjs
 sni-router/
 ├── bin/sni-router.mjs      # точка входа CLI
 ├── src/
-│   ├── cli.mjs             # команды daemon/test/status/set/recheck/pac/config
+│   ├── cli.mjs             # команды daemon/test/status/set/recheck/antizapret/pac/config
 │   ├── config.mjs          # конфиг, default-стратегии, валидация
-│   ├── router.mjs          # SOCKS5-роутер, direct/bypass, кэш доменов
+│   ├── router.mjs          # SOCKS5-роутер, direct/bypass/antizapret, кэш доменов
+│   ├── antizapret.mjs      # Antizapret fallback: PAC и HTTP CONNECT-прокси
+│   ├── antizapret-add.mjs  # серверная логика добавления URL/домена в Antizapret
+│   ├── domain-scanner.mjs  # сканер страницы: сбор CDN/статики из HTML и CSS
+│   ├── strategy-manager.mjs # автоподбор стратегий по доменам
 │   ├── socks.mjs           # SOCKS5 сервер/клиент
 │   ├── sni.mjs             # парсинг TLS ClientHello (SNI) и HTTP Host
 │   ├── bufsocket.mjs       # буферизованное чтение сокета
@@ -413,15 +546,23 @@ sni-router/
 │   ├── tester.mjs          # тестер стратегий
 │   ├── http.mjs            # PAC и HTTP API
 │   └── util.mjs            # утилиты
-├── test/sni.test.mjs       # unit-тесты (node:test)
+├── test/                   # unit-тесты (node:test)
 ├── scripts/
 │   ├── install.sh          # установка/удаление пользовательского сервиса
-│   └── install-plugin.sh   # установка GUI-плагина Omarchy Shell
-├── omarchy-plugin/alex.snirouter/
+│   ├── install-plugin.sh   # установка GUI-плагина Omarchy Shell
+│   └── install-chrome-extension.sh  # сборка CRX и политика Chrome
+├── chrome-extension/       # расширение Chrome «Antizapret URL»
+│   ├── manifest.json
+│   ├── background.js
+│   ├── shared.js
+│   ├── popup.html
+│   ├── popup.js
+│   ├── popup.css
+│   └── icons/
+├── omarchy-plugin/vesmbo.snirouter/
 │   ├── manifest.json
 │   ├── Panel.qml
 │   └── i18n/{en,ru}.json
-├── systemd/sni-router.service
 ├── LICENSE
 └── README.md
 ```

@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process'
 import net from 'node:net'
 import { errorMessage, expandHome, parseHostPort, sleep } from './util.mjs'
 
+const STABLE_RUN_MS = 60_000
+
 export async function isTcpOpen(host, port, timeoutMs = 300) {
   return new Promise((resolve) => {
     const socket = net.createConnection({ host, port })
@@ -28,9 +30,13 @@ export async function waitTcpOpen(host, port, timeoutMs = 2000, intervalMs = 100
 }
 
 export class CiadpiManager {
-  constructor({ config, logger }) {
+  constructor({ config, logger, name = 'default', upstream = null, profileArgs = null, manage = null }) {
     this.config = config
     this.logger = logger
+    this.name = name
+    this.upstreamOverride = upstream
+    this.profileArgsOverride = profileArgs
+    this.manageOverride = manage
     this.child = null
     this.stopping = false
     this.restartTimer = null
@@ -42,15 +48,27 @@ export class CiadpiManager {
     this.listening = false
   }
 
+  upstreamString() {
+    return this.upstreamOverride || this.config.byedpi.upstream
+  }
+
   upstream() {
-    return parseHostPort(this.config.byedpi.upstream)
+    return parseHostPort(this.upstreamString())
+  }
+
+  profileArgs() {
+    return [...(this.profileArgsOverride || this.config.byedpi.profileArgs)]
+  }
+
+  manageEnabled() {
+    return this.manageOverride === null ? this.config.byedpi.manage : this.manageOverride
   }
 
   async start() {
     this.stopping = false
-    if (!this.config.byedpi.manage) {
+    if (!this.manageEnabled()) {
       this.external = true
-      this.logger.info('ciadpi: внешнее управление (byedpi.manage=false)', { upstream: this.config.byedpi.upstream })
+      this.logger.info('ciadpi: внешнее управление (byedpi.manage=false)', { upstream: this.upstreamString() })
       return
     }
     const { host, port } = this.upstream()
@@ -63,7 +81,7 @@ export class CiadpiManager {
     this.spawnChild()
     const ok = await waitTcpOpen(host, port, 2500, 100)
     this.listening = ok
-    if (ok) this.logger.info('ciadpi: запущен', { pid: this.child?.pid, upstream: `${host}:${port}`, args: this.config.byedpi.profileArgs })
+    if (ok) this.logger.info('ciadpi: запущен', { pid: this.child?.pid, upstream: `${host}:${port}`, args: this.profileArgs() })
     else this.logger.warn('ciadpi: не дождался открытия порта', { upstream: `${host}:${port}`, error: this.lastError })
   }
 
@@ -72,7 +90,7 @@ export class CiadpiManager {
     this.external = false
     const { host, port } = this.upstream()
     const bin = expandHome(this.config.byedpi.bin)
-    const args = ['-i', host, '-p', String(port), ...this.config.byedpi.profileArgs]
+    const args = ['-i', host, '-p', String(port), ...this.profileArgs()]
     this.logger.info('ciadpi: запуск', { bin, args })
     let child
     try {
@@ -112,12 +130,13 @@ export class CiadpiManager {
         return
       }
       this.logger.warn('ciadpi: завершился неожиданно', { code, signal })
+      if (this.startedAt && Date.now() - Date.parse(this.startedAt) >= STABLE_RUN_MS) this.restarts = 0
       this.scheduleRestart()
     })
   }
 
   scheduleRestart() {
-    if (this.stopping || !this.config.byedpi.manage) return
+    if (this.stopping || !this.manageEnabled()) return
     if (this.restartTimer) return
     this.restarts++
     if (this.restarts > 50) {
@@ -135,7 +154,7 @@ export class CiadpiManager {
   }
 
   async restart() {
-    if (!this.config.byedpi.manage) return false
+    if (!this.manageEnabled()) return false
     await this.stop()
     this.stopping = false
     this.restarts = 0
@@ -171,13 +190,14 @@ export class CiadpiManager {
 
   info() {
     return {
-      managed: this.config.byedpi.manage && !this.external,
+      name: this.name,
+      managed: this.manageEnabled() && !this.external,
       external: this.external,
-      upstream: this.config.byedpi.upstream,
+      upstream: this.upstreamString(),
       listening: this.listening,
       pid: this.child?.pid || null,
       bin: this.config.byedpi.bin,
-      profileArgs: [...this.config.byedpi.profileArgs],
+      profileArgs: [...this.profileArgs()],
       restarts: this.restarts,
       lastError: this.lastError,
       lastExit: this.lastExit,

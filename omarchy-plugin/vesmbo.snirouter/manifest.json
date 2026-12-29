@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "id": "alex.snirouter",
+  "id": "vesmbo.snirouter",
   "name": "SNI Router",
-  "version": "0.1.0",
-  "author": "alex",
-  "description": "SNI DPI bypass router: status, cached domains and strategy test",
+  "version": "0.2.1",
+  "author": "vesmbo",
+  "description": "SNI DPI bypass router: status, cached domains and Antizapret add",
   "kinds": [
     "bar-widget"
   ],

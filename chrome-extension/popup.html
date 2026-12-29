@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Добавить в антизапрет</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <img src="icons/icon48.png" width="32" height="32" alt="">
+    <div>
+      <div class="title">Добавить в антизапрет</div>
+      <div class="subtitle" id="source-hint">Проверяю буфер обмена…</div>
+    </div>
+  </header>
+
+  <label class="label" for="target">URL или домен</label>
+  <input id="target" type="text" placeholder="https://rutor.info/top" autocomplete="off" spellcheck="false">
+
+  <div class="buttons">
+    <button id="add" class="primary" type="button">Добавить в антизапрет</button>
+    <button id="current" type="button">Текущая вкладка</button>
+  </div>
+
+  <div id="status" class="status" role="status"></div>
+  <div class="hint">Скопируйте URL в адресной строке (Ctrl+C), затем нажмите кнопку расширения. Горячая клавиша Alt+Shift+A добавляет текущую вкладку.</div>
+
+  <label class="label" for="api">API sni-router</label>
+  <input id="api" type="text" placeholder="http://127.0.0.1:8765" autocomplete="off" spellcheck="false">
+
+  <script src="shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,24 +1,18 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
   id: root
-  moduleName: "alex.snirouter"
+  moduleName: "vesmbo.snirouter"
 
   readonly property string apiBase: Quickshell.env("SNI_ROUTER_API_BASE") || "http://127.0.0.1:8765"
-  readonly property string homeDir: Quickshell.env("HOME") || ""
-  readonly property string configDir: (Quickshell.env("XDG_CONFIG_HOME") || (root.homeDir + "/.config")) + "/sni-router"
-  readonly property string projectDir: Quickshell.env("SNI_ROUTER_PROJECT_DIR") || (root.homeDir + "/opencode_workflow/sni-router")
-
   readonly property color popupText: Commons.Color.popups.text
   readonly property color popupDim: Qt.darker(root.popupText, 1.6)
   readonly property color accent: Commons.Color.accent
   readonly property color hoverFill: Style.hoverFillFor(root.popupText, root.accent)
-  readonly property color selectedFill: Style.selectedFillFor(root.popupText, root.accent)
 
   property bool popupOpen: false
   property bool daemonUp: false
@@ -26,12 +20,8 @@ BarWidget {
   property string message: ""
   property bool messageError: false
 
-  property string busyDomain: ""
-  property string busyMode: ""
-
-  property bool testing: false
-  property bool applying: false
-  property var lastTest: null
+  property bool adding: false
+  property string addTarget: ""
 
   readonly property bool bypassReady: root.daemonUp && root.daemonStatus && root.daemonStatus.ciadpi && root.daemonStatus.ciadpi.listening
   readonly property string tooltip: {
@@ -43,7 +33,7 @@ BarWidget {
   readonly property var domains: root.daemonStatus && root.daemonStatus.domains ? root.daemonStatus.domains : []
   readonly property int visibleDomainRows: Math.min(root.domains.length, 4)
   readonly property real domainListHeight: root.visibleDomainRows > 0
-    ? root.visibleDomainRows * Style.space(64) + Math.max(0, root.visibleDomainRows - 1) * Style.space(4)
+    ? root.visibleDomainRows * Style.space(50) + Math.max(0, root.visibleDomainRows - 1) * Style.space(4)
     : 0
 
   readonly property var statModel: {
@@ -64,8 +54,7 @@ BarWidget {
   }
 
   readonly property string ciadpiText: root.buildCiadpiText()
-  readonly property string bestSummary: root.buildBestSummary()
-  readonly property string testTime: root.buildTestTime()
+  readonly property string antizapretText: root.buildAntizapretText()
 
   Commons.Translations {
     id: strings
@@ -93,15 +82,6 @@ BarWidget {
     }
   }
 
-  function loadTest(raw) {
-    try {
-      var data = JSON.parse(String(raw || "null"))
-      if (!data || !Array.isArray(data.results)) return
-      if (data.results.length > 20) data.results = data.results.slice(0, 20)
-      root.lastTest = data
-    } catch (e) {}
-  }
-
   function responseError(outText, errText) {
     try {
       var obj = JSON.parse(String(outText || ""))
@@ -111,36 +91,19 @@ BarWidget {
     return text.slice(0, 300)
   }
 
-  function matchesSuffix(domain, suffix) {
-    var d = String(domain || "").toLowerCase()
-    var s = String(suffix || "").toLowerCase()
-    if (!d || !s) return false
-    return d === s || d.endsWith("." + s)
-  }
-
-  function manualMode(domain) {
-    var settings = root.daemonStatus && root.daemonStatus.settings ? root.daemonStatus.settings : null
-    if (!settings) return "auto"
-    var bypass = settings.bypassDomains || []
-    for (var i = 0; i < bypass.length; i++) {
-      if (root.matchesSuffix(domain, bypass[i])) return "bypass"
-    }
-    var direct = settings.directDomains || []
-    for (var j = 0; j < direct.length; j++) {
-      if (root.matchesSuffix(domain, direct[j])) return "direct"
-    }
-    return "auto"
-  }
-
   function reasonText(reason) {
     var r = String(reason || "")
     if (r === "auto-direct") return strings.t("reason.autoDirect")
-    if (r === "cache:direct" || r === "auto-direct") return strings.t("reason.direct")
-    if (r === "cache:bypass") return strings.t("reason.bypass")
-    if (r === "fallback-direct-failed") return strings.t("reason.fallback")
+    if (r === "cache:direct" || r === "direct" || r === "auto") return strings.t("reason.direct")
+    if (r === "cache:bypass" || r === "bypass") return strings.t("reason.bypass")
+    if (r === "cache:antizapret" || r === "antizapret") return strings.t("reason.antizapret")
     if (r.indexOf("config-bypass") === 0) return strings.t("reason.manualBypass")
     if (r.indexOf("config-direct") === 0) return strings.t("reason.manualDirect")
-    if (r === "bypass-failed-direct-ok") return strings.t("reason.bypassFailed")
+    if (r.indexOf("config-antizapret") === 0) return strings.t("reason.manualAntizapret")
+    if (r === "fallback-direct-bypass-failed") return strings.t("reason.antizapretFallback")
+    if (r === "bypass-failed" || r === "bypass-failed-direct-ok" || r === "antizapret-failed-bypass-ok") return strings.t("reason.bypassFailed")
+    if (r === "antizapret-failed" || r === "antizapret-failed-direct-ok") return strings.t("reason.antizapretFailed")
+    if (r === "fallback" || r === "fallback-direct-failed" || r.slice(-9) === "-fallback") return strings.t("reason.fallback")
     return r
   }
 
@@ -178,70 +141,74 @@ BarWidget {
     return strings.t("info.ciadpi") + ": " + parts.join(" · ")
   }
 
-  function buildBestSummary() {
-    var data = root.lastTest
-    if (!data) return ""
-    if (!data.best) return strings.t("tests.noBest")
-    var name = data.best && data.best.strategy && data.best.strategy.name
-      ? String(data.best.strategy.name).slice(0, 60) : "?"
-    var pct = Number(data.best.successPercentage || 0).toFixed(1)
-    return strings.t("tests.best").arg(name).arg(pct)
+  function buildAntizapretText() {
+    var az = root.daemonStatus && root.daemonStatus.antizapret ? root.daemonStatus.antizapret : null
+    if (!az) return ""
+    var parts = []
+    parts.push(az.enabled ? strings.t("antizapret.enabled") : strings.t("antizapret.disabled"))
+    parts.push(strings.t("antizapret.proxies").arg(String(Number(az.proxyCount || 0))))
+    var stats = root.daemonStatus && root.daemonStatus.stats ? root.daemonStatus.stats : null
+    if (stats) parts.push(strings.t("antizapret.routes").arg(String(Number(stats.antizapret || 0))))
+    if (az.lastRefreshAt) {
+      parts.push(strings.t("antizapret.refreshed").arg(String(az.lastRefreshAt).replace("T", " ").slice(0, 19)))
+    }
+    if (az.lastError) parts.push(strings.t("antizapret.error").arg(String(az.lastError).slice(0, 60)))
+    return strings.t("info.antizapret") + ": " + parts.join(" · ")
   }
 
-  function buildTestTime() {
-    var raw = root.lastTest && root.lastTest.timestamp ? String(root.lastTest.timestamp) : ""
-    if (!raw) return "—"
-    return raw.replace("T", " ").slice(0, 19)
-  }
-
-  function testRowText(entry) {
+  function routeText(entry) {
     if (!entry) return ""
-    var name = entry.strategy && entry.strategy.name ? String(entry.strategy.name).slice(0, 46) : "?"
-    var count = Number(entry.successCount || 0)
-    var total = Number(entry.total || 0)
-    var pct = Number(entry.successPercentage || 0).toFixed(1)
-    var ms = entry.medianTlsMs === null || entry.medianTlsMs === undefined
-      ? "—" : String(Math.round(Number(entry.medianTlsMs)))
-    return strings.t("tests.row").arg(name).arg(String(count)).arg(String(total)).arg(pct).arg(ms)
+    var detail = entry.route ? String(entry.route) : strings.t("add.noRoute")
+    if (entry.strategy) detail += " · " + String(entry.strategy)
+    if (entry.verified === false && entry.error) detail += " — " + String(entry.error).slice(0, 80)
+    return String(entry.domain || "?") + " → " + detail
   }
 
-  function setMode(domain, mode) {
-    if (!root.daemonUp || root.busyDomain !== "") return
+  function formatAddResult(data) {
+    if (!data) return strings.t("add.failed")
+    if (!data.ok) return data.error ? String(data.error) : strings.t("add.failed")
+    var lines = []
+    var rootLine = data.rootAdded
+      ? strings.t("add.rootAdded").arg(String(data.domain || ""))
+      : strings.t("add.rootExists").arg(String(data.domain || ""))
+    if (data.rootProbe && data.rootProbe.ok) {
+      rootLine += " · HTTP " + String(data.rootProbe.status) + " · " + String(data.rootProbe.ms) + " ms"
+    }
+    lines.push(rootLine)
+    if (data.scanError) lines.push(strings.t("add.scanError").arg(String(data.scanError)))
+    var routes = Array.isArray(data.routes) ? data.routes : []
+    for (var i = 0; i < Math.min(routes.length, 6); i++) lines.push(root.routeText(routes[i]))
+    if (routes.length > 6) lines.push(strings.t("add.moreRoutes").arg(String(routes.length - 6)))
+    return lines.join("\n")
+  }
+
+  function addResultHasFailure(data) {
+    if (!data || !data.ok || data.scanError) return true
+    var routes = Array.isArray(data.routes) ? data.routes : []
+    for (var i = 0; i < routes.length; i++) {
+      if (routes[i] && routes[i].verified === false) return true
+    }
+    return false
+  }
+
+  function submitAdd() {
+    if (root.adding) return
+    var value = String(root.addTarget || "").trim()
+    if (!value) {
+      root.message = strings.t("add.placeholder")
+      root.messageError = true
+      return
+    }
+    root.adding = true
     root.message = ""
     root.messageError = false
-    root.busyDomain = domain
-    root.busyMode = mode
-    modeProcess.command = [
-      "curl", "-sS", "--fail-with-body", "--max-time", "5",
-      "-X", "POST", root.apiBase + "/mode",
+    addProcess.command = [
+      "curl", "-sS", "--fail-with-body", "--max-time", "90",
+      "-X", "POST", root.apiBase + "/antizapret/add",
       "-H", "Content-Type: application/json",
-      "-d", JSON.stringify({ domain: domain, mode: mode })
+      "-d", JSON.stringify({ target: value, scan: true })
     ]
-    modeProcess.running = true
-  }
-
-  function applyBest() {
-    if (!root.lastTest || !root.lastTest.best || !root.lastTest.best.strategy || root.applying || root.testing) return
-    var name = String(root.lastTest.best.strategy.name || "")
-    if (!name) return
-    root.applying = true
-    root.message = ""
-    root.messageError = false
-    strategyProcess.command = [
-      "curl", "-sS", "--fail-with-body", "--max-time", "12",
-      "-X", "POST", root.apiBase + "/strategy",
-      "-H", "Content-Type: application/json",
-      "-d", JSON.stringify({ name: name })
-    ]
-    strategyProcess.running = true
-  }
-
-  function runTest() {
-    if (root.testing) return
-    root.testing = true
-    root.message = ""
-    root.messageError = false
-    testProcess.running = true
+    addProcess.running = true
   }
 
   onPopupOpenChanged: {
@@ -249,7 +216,6 @@ BarWidget {
       message = ""
       messageError = false
       refresh()
-      lastTestFile.reload()
     }
   }
 
@@ -412,6 +378,17 @@ BarWidget {
         }
 
         Text {
+          visible: root.antizapretText !== ""
+          textFormat: Text.PlainText
+          text: root.antizapretText
+          color: root.popupDim
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          width: parent.width
+          elide: Text.ElideRight
+        }
+
+        Text {
           textFormat: Text.PlainText
           text: strings.t("info.profile") + ": " + root.profileArgsText
           color: root.popupDim
@@ -469,7 +446,7 @@ BarWidget {
             }
 
             width: domainsList.width
-            height: Style.space(64)
+            height: Style.space(50)
             radius: Style.space(8)
             color: rowHover.hovered ? root.hoverFill : "transparent"
 
@@ -492,50 +469,14 @@ BarWidget {
                 elide: Text.ElideRight
               }
 
-              Item {
+              Text {
                 width: parent.width
-                height: Style.space(22)
-
-                Text {
-                  anchors.left: parent.left
-                  anchors.right: modesRow.left
-                  anchors.rightMargin: Style.space(6)
-                  anchors.verticalCenter: parent.verticalCenter
-                  textFormat: Text.PlainText
-                  text: root.rowDetail(domainRow.modelData)
-                  color: root.popupDim
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                  elide: Text.ElideRight
-                }
-
-                Row {
-                  id: modesRow
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(4)
-
-                  Repeater {
-                    model: [
-                      { key: "auto", label: strings.t("action.auto") },
-                      { key: "direct", label: strings.t("action.direct") },
-                      { key: "bypass", label: strings.t("action.bypass") }
-                    ]
-
-                    Button {
-                      required property var modelData
-                      text: String(modelData.label)
-                      selected: root.manualMode(domainRow.modelData.domain) === String(modelData.key)
-                      enabled: root.daemonUp && root.busyDomain === ""
-                      fontFamily: Style.font.family
-                      fontSize: Style.font.caption
-                      horizontalPadding: Style.space(6)
-                      verticalPadding: Style.space(2)
-                      focusable: false
-                      onClicked: root.setMode(domainRow.modelData.domain, String(modelData.key))
-                    }
-                  }
-                }
+                textFormat: Text.PlainText
+                text: root.rowDetail(domainRow.modelData)
+                color: root.popupDim
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
               }
             }
           }
@@ -548,114 +489,60 @@ BarWidget {
           opacity: 0.35
         }
 
-        Row {
+        Column {
           width: parent.width
-          spacing: Style.space(8)
+          spacing: Style.space(6)
 
           Text {
             textFormat: Text.PlainText
-            text: strings.t("tests.title")
+            text: strings.t("add.title")
             color: root.popupText
             font.family: Style.font.family
             font.pixelSize: Style.font.subtitle
             font.bold: true
-            width: parent.width - testButton.width - parent.spacing
-            anchors.verticalCenter: parent.verticalCenter
-          }
-
-          Button {
-            id: testButton
-            text: root.testing ? strings.t("tests.running") : strings.t("tests.run")
-            enabled: !root.testing && !root.applying
-            fontFamily: Style.font.family
-            fontSize: Style.font.bodySmall
-            horizontalPadding: Style.space(8)
-            verticalPadding: Style.space(3)
-            focusable: false
-            anchors.verticalCenter: parent.verticalCenter
-            onClicked: root.runTest()
-          }
-        }
-
-        Text {
-          visible: root.testing
-          textFormat: Text.PlainText
-          text: strings.t("tests.running")
-          color: root.accent
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          width: parent.width
-          wrapMode: Text.WordWrap
-        }
-
-        Text {
-          visible: !root.lastTest
-          textFormat: Text.PlainText
-          text: strings.t("tests.empty")
-          color: root.popupDim
-          font.family: Style.font.family
-          font.pixelSize: Style.font.bodySmall
-          width: parent.width
-          wrapMode: Text.WordWrap
-        }
-
-        Column {
-          visible: root.lastTest !== null
-          width: parent.width
-          spacing: Style.space(2)
-
-          Text {
-            textFormat: Text.PlainText
-            text: root.bestSummary
-            color: root.lastTest && root.lastTest.best ? root.accent : root.popupDim
-            font.family: Style.font.family
-            font.pixelSize: Style.font.bodySmall
-            font.bold: true
             width: parent.width
-            wrapMode: Text.WordWrap
-          }
-
-          Repeater {
-            model: root.lastTest && root.lastTest.results ? root.lastTest.results.slice(0, 2) : []
-
-            Text {
-              required property var modelData
-              textFormat: Text.PlainText
-              text: root.testRowText(modelData)
-              color: root.popupDim
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              width: parent.width
-              elide: Text.ElideRight
-            }
           }
 
           Row {
             width: parent.width
             spacing: Style.space(8)
 
+            TextField {
+              id: addField
+              width: parent.width - addButton.width - parent.spacing
+              anchors.verticalCenter: parent.verticalCenter
+              placeholderText: strings.t("add.placeholder")
+              foreground: root.popupText
+              accent: root.accent
+              font.pixelSize: Style.font.bodySmall
+              verticalPadding: Style.space(4)
+              enabled: root.daemonUp && !root.adding
+              onTextEdited: root.addTarget = text
+              Keys.onReturnPressed: function(event) {
+                root.submitAdd()
+                event.accepted = true
+              }
+              Keys.onEnterPressed: function(event) {
+                root.submitAdd()
+                event.accepted = true
+              }
+              Keys.onEscapePressed: function(event) {
+                focus = false
+                event.accepted = true
+              }
+            }
+
             Button {
-              id: applyButton
-              visible: root.lastTest !== null && root.lastTest.best !== null
-              text: root.applying ? strings.t("tests.applying") : strings.t("tests.applyBest")
-              enabled: root.daemonUp && !root.applying && !root.testing
+              id: addButton
+              text: root.adding ? strings.t("add.running") : strings.t("add.action")
+              enabled: root.daemonUp && !root.adding
               fontFamily: Style.font.family
               fontSize: Style.font.bodySmall
               horizontalPadding: Style.space(8)
               verticalPadding: Style.space(3)
               focusable: false
-              onClicked: root.applyBest()
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              text: strings.t("tests.last").arg(root.testTime)
-              color: root.popupDim
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              width: parent.width - applyButton.width - parent.spacing
               anchors.verticalCenter: parent.verticalCenter
-              elide: Text.ElideRight
+              onClicked: root.submitAdd()
             }
           }
         }
@@ -698,103 +585,40 @@ BarWidget {
   }
 
   Process {
-    id: modeProcess
+    id: addProcess
     running: false
     command: []
 
     stdout: StdioCollector {
-      id: modeOutput
+      id: addOutput
       waitForEnd: true
     }
 
     stderr: StdioCollector {
-      id: modeError
+      id: addError
       waitForEnd: true
     }
 
     onExited: function(exitCode) {
-      if (exitCode !== 0) {
-        root.message = root.responseError(modeOutput.text, modeError.text)
+      root.adding = false
+      var data = null
+      try {
+        data = JSON.parse(String(addOutput.text || ""))
+      } catch (e) {}
+      if (!data) {
+        root.message = root.responseError(addOutput.text, addError.text)
         root.messageError = true
-      } else {
-        root.message = ""
-        root.messageError = false
+        root.refresh()
+        return
       }
-      root.busyDomain = ""
-      root.busyMode = ""
-      root.refresh()
-    }
-  }
-
-  Process {
-    id: strategyProcess
-    running: false
-    command: []
-
-    stdout: StdioCollector {
-      id: strategyOutput
-      waitForEnd: true
-    }
-
-    stderr: StdioCollector {
-      id: strategyError
-      waitForEnd: true
-    }
-
-    onExited: function(exitCode) {
-      root.applying = false
-      if (exitCode !== 0) {
-        root.message = root.responseError(strategyOutput.text, strategyError.text)
-        root.messageError = true
-      } else {
-        var name = root.lastTest && root.lastTest.best && root.lastTest.best.strategy
-          ? String(root.lastTest.best.strategy.name) : "?"
-        root.message = strings.t("tests.applied").arg(name)
-        root.messageError = false
+      root.message = root.formatAddResult(data)
+      root.messageError = root.addResultHasFailure(data)
+      if (data.ok) {
+        root.addTarget = ""
+        addField.text = ""
       }
       root.refresh()
     }
-  }
-
-  Process {
-    id: testProcess
-    running: false
-    command: [
-      "/usr/bin/node", root.projectDir + "/bin/sni-router.mjs", "test",
-      "--group", "youtube", "--json", "--timeout", "3", "--delay", "300"
-    ]
-
-    stdout: StdioCollector {
-      id: testOutput
-      waitForEnd: true
-    }
-
-    stderr: StdioCollector {
-      id: testError
-      waitForEnd: true
-    }
-
-    onExited: function(exitCode) {
-      root.testing = false
-      if (exitCode !== 0) {
-        root.message = root.responseError(testOutput.text, testError.text)
-        root.messageError = true
-      } else {
-        root.loadTest(testOutput.text)
-        root.message = ""
-        root.messageError = false
-      }
-    }
-  }
-
-  FileView {
-    id: lastTestFile
-    path: root.configDir + "/last-test.json"
-    watchChanges: true
-    printErrors: false
-    onLoaded: root.loadTest(text())
-    onLoadFailed: root.lastTest = null
-    onFileChanged: reload()
   }
 
   Timer {

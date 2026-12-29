@@ -1,14 +1,67 @@
 import { BufferedSocketReader } from './bufsocket.mjs'
 import { acceptSocksClient, connectTcp, connectViaSocks5, socksReply } from './socks.mjs'
 import { classifyInitial } from './sni.mjs'
-import { domainMatches, errorMessage, normalizeDomain, VERSION } from './util.mjs'
-import { pacProxyFor, saveConfig, validateConfig } from './config.mjs'
+import { domainMatches, errorMessage, formatHostPort, httpBaseFor, normalizeDomain, validateDomain, VERSION } from './util.mjs'
+import { applyManualModeToConfig, pacProxyFor, saveConfig, validateConfig } from './config.mjs'
+
+const MAX_CACHE_ENTRIES = 2000
+
+function waitFirstResponse(socket, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let timer = null
+    const cleanup = () => {
+      if (timer) clearTimeout(timer)
+      socket.removeListener('data', onData)
+      socket.removeListener('error', onError)
+      socket.removeListener('close', onClose)
+      socket.removeListener('end', onEnd)
+    }
+    const fail = (message) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error(message))
+    }
+    const onData = (chunk) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      socket.pause()
+      resolve(chunk)
+    }
+    const onError = (err) => fail(errorMessage(err))
+    const onClose = () => fail('соединение закрыто без ответа')
+    const onEnd = () => fail('соединение закрыто без ответа')
+    timer = setTimeout(() => fail(`нет ответа за ${timeoutMs} мс`), timeoutMs)
+    timer.unref?.()
+    socket.once('data', onData)
+    socket.once('error', onError)
+    socket.once('close', onClose)
+    socket.once('end', onEnd)
+    socket.resume()
+  })
+}
 
 export class Router {
-  constructor({ config, logger, getCiadpiInfo = () => ({}) }) {
+  constructor({
+    config,
+    logger,
+    getCiadpiInfo = () => ({}),
+    resolveBypassUpstream = () => null,
+    getStrategyInfo = () => null,
+    antizapret = null,
+    getAntizapretInfo = null,
+    getBypassCandidates = () => [],
+  }) {
     this.config = config
     this.logger = logger
     this.getCiadpiInfo = getCiadpiInfo
+    this.resolveBypassUpstream = resolveBypassUpstream
+    this.getStrategyInfo = getStrategyInfo
+    this.antizapret = antizapret
+    this.getAntizapretInfo = getAntizapretInfo
+    this.getBypassCandidates = getBypassCandidates
     const { listen, httpListen, upstream } = validateConfig(config)
     this.listen = listen
     this.httpListen = httpListen
@@ -17,7 +70,7 @@ export class Router {
     this.cache = new Map()
     this.recent = []
     this.startedAt = Date.now()
-    this.stats = { connections: 0, direct: 0, bypass: 0, fallbacks: 0, errors: 0, active: 0 }
+    this.stats = { connections: 0, direct: 0, bypass: 0, antizapret: 0, fallbacks: 0, errors: 0, active: 0 }
   }
 
   remember(key, mode, reason, extra = {}) {
@@ -34,7 +87,28 @@ export class Router {
     }
     if (prev && prev.mode === mode) entry.createdAt = prev.createdAt || prev.updatedAt
     else entry.createdAt = entry.updatedAt
+    if (this.cache.has(key)) {
+      this.cache.delete(key)
+    } else if (this.cache.size >= MAX_CACHE_ENTRIES) {
+      this.pruneCache(now)
+      while (this.cache.size >= MAX_CACHE_ENTRIES) {
+        const oldest = this.cache.keys().next().value
+        if (oldest === undefined) break
+        this.cache.delete(oldest)
+      }
+    }
     this.cache.set(key, entry)
+  }
+
+  pruneCache(now = Date.now()) {
+    let removed = 0
+    for (const [key, entry] of this.cache) {
+      if (!entry || Date.parse(entry.expiresAt) <= now) {
+        this.cache.delete(key)
+        removed++
+      }
+    }
+    return removed
   }
 
   pushRecent(entry) {
@@ -45,11 +119,18 @@ export class Router {
   getRule(key) {
     const domain = normalizeDomain(key)
     if (!domain) return { mode: 'auto', forced: false, reason: 'no-domain' }
-    for (const suffix of this.config.bypassDomains || []) {
-      if (domainMatches(domain, suffix)) return { mode: 'bypass', forced: true, reason: `config-bypass:${suffix}` }
+    const lists = [
+      ['bypass', this.config.bypassDomains],
+      ['direct', this.config.directDomains],
+      ['antizapret', this.config.antizapretDomains],
+    ]
+    for (const [mode, list] of lists) {
+      const match = (list || []).find((item) => normalizeDomain(item) === domain)
+      if (match) return { mode, forced: true, reason: `config-${mode}:${normalizeDomain(match)}` }
     }
-    for (const suffix of this.config.directDomains || []) {
-      if (domainMatches(domain, suffix)) return { mode: 'direct', forced: true, reason: `config-direct:${suffix}` }
+    for (const [mode, list] of lists) {
+      const suffix = (list || []).find((item) => domainMatches(domain, item))
+      if (suffix) return { mode, forced: true, reason: `config-${mode}:${normalizeDomain(suffix)}` }
     }
     const entry = this.cache.get(domain)
     if (entry) {
@@ -62,15 +143,8 @@ export class Router {
   }
 
   async setManualMode(domain, rawMode) {
-    const d = normalizeDomain(domain)
-    const mode = String(rawMode || '').toLowerCase()
-    if (!d) throw new Error('пустой домен')
-    if (!['auto', 'direct', 'bypass'].includes(mode)) throw new Error('режим должен быть auto, direct или bypass')
-    const removeMatches = (list, target) => (list || []).filter((x) => normalizeDomain(x) !== target)
-    this.config.bypassDomains = removeMatches(this.config.bypassDomains, d)
-    this.config.directDomains = removeMatches(this.config.directDomains, d)
-    if (mode === 'bypass') this.config.bypassDomains.push(d)
-    if (mode === 'direct') this.config.directDomains.push(d)
+    const result = applyManualModeToConfig(this.config, domain, rawMode)
+    const { domain: d, mode } = result
     if (mode === 'auto') {
       for (const key of [...this.cache.keys()]) {
         if (domainMatches(key, d)) this.cache.delete(key)
@@ -80,7 +154,7 @@ export class Router {
     }
     await saveConfig(this.config)
     this.logger.info('manual mode updated', { domain: d, mode })
-    return { domain: d, mode }
+    return result
   }
 
   recheck(domain) {
@@ -89,7 +163,7 @@ export class Router {
       this.cache.clear()
       return n
     }
-    const d = normalizeDomain(domain)
+    const d = validateDomain(domain)
     let n = 0
     for (const key of [...this.cache.keys()]) {
       if (domainMatches(key, d) || domainMatches(d, key)) {
@@ -100,26 +174,45 @@ export class Router {
     return n
   }
 
+  getObservedBypassDomains() {
+    const out = new Set()
+    for (const raw of this.config.bypassDomains || []) {
+      const domain = normalizeDomain(raw)
+      if (domain) out.add(domain)
+    }
+    const now = Date.now()
+    for (const [domain, entry] of this.cache.entries()) {
+      if (entry?.mode === 'bypass' && Date.parse(entry.expiresAt) > now) out.add(domain)
+    }
+    return [...out]
+  }
+
   getStatus() {
     const now = Date.now()
+    this.pruneCache(now)
     return {
       version: VERSION,
       uptimeSeconds: Math.floor((now - this.startedAt) / 1000),
-      listen: `${this.listen.host}:${this.listen.port}`,
-      httpListen: `${this.httpListen.host}:${this.httpListen.port}`,
-      pacUrl: `http://${this.httpListen.host}:${this.httpListen.port}/proxy.pac`,
+      listen: formatHostPort(this.listen.host, this.listen.port),
+      httpListen: formatHostPort(this.httpListen.host, this.httpListen.port),
+      pacUrl: `${httpBaseFor(this.config)}/proxy.pac`,
       pacProxy: this.pacProxy,
-      upstream: `${this.upstream.host}:${this.upstream.port}`,
+      upstream: formatHostPort(this.upstream.host, this.upstream.port),
       ciadpi: this.getCiadpiInfo(),
+      strategyManager: this.getStrategyInfo ? this.getStrategyInfo() : null,
+      antizapret: this.getAntizapretInfo
+        ? this.getAntizapretInfo()
+        : (this.antizapret?.getInfo?.() || null),
       stats: { ...this.stats },
       settings: {
         directProbeTimeoutMs: this.config.directProbeTimeoutMs,
         cacheTtlSeconds: this.config.cacheTtlSeconds,
         bypassDomains: [...this.config.bypassDomains],
         directDomains: [...this.config.directDomains],
+        antizapretDomains: [...this.config.antizapretDomains],
         byedpiProfileArgs: [...this.config.byedpi.profileArgs],
       },
-      domains: [...this.cache.values()].sort((a, b) => a.domain.localeCompare(b.domain)),
+      domains: [...this.cache.values()].filter((e) => Date.parse(e.expiresAt) > now).sort((a, b) => a.domain.localeCompare(b.domain)),
       recent: [...this.recent],
     }
   }
@@ -170,70 +263,135 @@ export class Router {
       }
 
       const rule = this.getRule(routeKey)
+      const errors = []
+      let fallbackCounted = false
+      const countFallback = () => {
+        if (fallbackCounted) return
+        fallbackCounted = true
+        this.stats.fallbacks++
+      }
+      const attempt = async (route, opts) => {
+        this.stats[route]++
+        try {
+          if (route === 'direct') return await this.openDirect(clientSocket, target, initial, routeKey, opts)
+          if (route === 'bypass') return await this.openBypass(clientSocket, target, initial, routeKey, opts)
+          return await this.openAntizapret(clientSocket, target, initial, routeKey, opts)
+        } catch (err) {
+          this.stats[route] = Math.max(0, this.stats[route] - 1)
+          throw err
+        }
+      }
+      const succeed = (route, reason, info) => {
+        this.pushRecent({ ...meta, route, reason, ...info })
+        this.logger.info(`route=${route}`, { domain: routeKey, reason, forced: rule.forced, ...info })
+      }
+
       if (rule.mode === 'bypass') {
         try {
-          this.stats.bypass++
-          const infoBypass = await this.openBypass(clientSocket, target, initial, routeKey, { remember: false, reason: rule.reason })
-          this.pushRecent({ ...meta, route: 'bypass', reason: rule.reason, ...infoBypass })
-          this.logger.info('route=bypass', { domain: routeKey, reason: rule.reason, forced: rule.forced, ...infoBypass })
+          const info = await attempt('bypass', { remember: false, reason: rule.reason })
+          succeed('bypass', rule.reason, info)
           return
         } catch (err) {
           if (rule.forced) throw err
+          errors.push(`bypass: ${errorMessage(err)}`)
           this.logger.warn('cached bypass failed, trying direct', { domain: routeKey, error: errorMessage(err) })
-          this.stats.bypass = Math.max(0, this.stats.bypass - 1)
           this.cache.delete(routeKey)
-          // Раньше домен шёл через bypass, но upstream сейчас недоступен — пробуем direct.
-          this.stats.direct++
-          try {
-            const infoDirect = await this.openDirect(clientSocket, target, initial, routeKey, { remember: true, reason: 'bypass-failed-direct-ok' })
-            this.pushRecent({ ...meta, route: 'direct', reason: 'bypass-failed', ...infoDirect })
-            this.logger.info('route=direct', { domain: routeKey, reason: 'bypass-failed', ...infoDirect })
-            return
-          } catch (directErr) {
-            this.stats.direct = Math.max(0, this.stats.direct - 1)
-            throw new Error(`bypass: ${errorMessage(err)}; direct: ${errorMessage(directErr)}`)
-          }
+          countFallback()
+        }
+        // Раньше домен шёл через bypass, но upstream сейчас недоступен — пробуем direct.
+        try {
+          const info = await attempt('direct', { remember: true, reason: 'bypass-failed-direct-ok' })
+          succeed('direct', 'bypass-failed', info)
+          return
+        } catch (err) {
+          errors.push(`direct: ${errorMessage(err)}`)
+          this.logger.warn('cached bypass/direct failed, trying antizapret', { domain: routeKey, error: errorMessage(err) })
+        }
+        try {
+          const info = await attempt('antizapret', { remember: true, reason: 'bypass-direct-failed-antizapret-ok' })
+          succeed('antizapret', 'fallback', info)
+          return
+        } catch (err) {
+          errors.push(`antizapret: ${errorMessage(err)}`)
+          throw new Error(errors.join('; '))
+        }
+      }
+
+      if (rule.mode === 'antizapret') {
+        try {
+          const info = await attempt('antizapret', { remember: false, reason: rule.reason })
+          succeed('antizapret', rule.reason, info)
+          return
+        } catch (err) {
+          if (rule.forced) throw err
+          errors.push(`antizapret: ${errorMessage(err)}`)
+          this.logger.warn('cached antizapret failed, trying direct', { domain: routeKey, error: errorMessage(err) })
+          this.cache.delete(routeKey)
+          countFallback()
+        }
+        try {
+          const info = await attempt('direct', { remember: true, reason: 'antizapret-failed-direct-ok' })
+          succeed('direct', 'antizapret-failed', info)
+          return
+        } catch (err) {
+          errors.push(`direct: ${errorMessage(err)}`)
+          this.logger.warn('cached antizapret/direct failed, trying bypass', { domain: routeKey, error: errorMessage(err) })
+        }
+        try {
+          const info = await attempt('bypass', { remember: true, reason: 'antizapret-direct-failed-bypass-ok' })
+          succeed('bypass', 'fallback', info)
+          return
+        } catch (err) {
+          errors.push(`bypass: ${errorMessage(err)}`)
+          throw new Error(errors.join('; '))
         }
       }
 
       if (rule.mode === 'direct') {
         try {
-          this.stats.direct++
-          const infoDirect = await this.openDirect(clientSocket, target, initial, routeKey, { remember: false })
-          this.pushRecent({ ...meta, route: 'direct', reason: rule.reason, ...infoDirect })
-          this.logger.info('route=direct', { domain: routeKey, reason: rule.reason, forced: rule.forced, ...infoDirect })
+          const info = await attempt('direct', { remember: false, reason: rule.reason })
+          succeed('direct', rule.reason, info)
           return
         } catch (err) {
           if (rule.forced) throw err
+          errors.push(`direct: ${errorMessage(err)}`)
           this.logger.warn('cached direct failed, switching to bypass', { domain: routeKey, error: errorMessage(err) })
-          this.stats.direct = Math.max(0, this.stats.direct - 1)
         }
       } else if (rule.mode === 'auto') {
         try {
-          this.stats.direct++
-          const infoDirect = await this.openDirect(clientSocket, target, initial, routeKey, { remember: true, reason: 'auto-direct' })
-          this.pushRecent({ ...meta, route: 'direct', reason: 'auto', ...infoDirect })
-          this.logger.info('route=direct', { domain: routeKey, reason: 'auto', ...infoDirect })
+          const info = await attempt('direct', { remember: true, reason: 'auto-direct' })
+          succeed('direct', 'auto', info)
           return
         } catch (err) {
-          this.stats.direct = Math.max(0, this.stats.direct - 1)
+          errors.push(`direct: ${errorMessage(err)}`)
           this.logger.info('direct failed, trying bypass', { domain: routeKey, error: errorMessage(err) })
         }
       }
 
       // Сюда попадаем: auto после неудачи direct либо cached direct после ошибки.
-      this.stats.fallbacks++
-      this.stats.bypass++
+      countFallback()
       try {
-        const infoBypass = await this.openBypass(clientSocket, target, initial, routeKey, {
+        const info = await attempt('bypass', {
           remember: !rule.forced,
           reason: rule.mode === 'auto' ? 'fallback-direct-failed' : `${rule.reason}-fallback`,
         })
-        this.pushRecent({ ...meta, route: 'bypass', reason: rule.mode === 'auto' ? 'fallback' : rule.reason, ...infoBypass })
-        this.logger.info('route=bypass', { domain: routeKey, reason: 'fallback', ...infoBypass })
+        succeed('bypass', rule.mode === 'auto' ? 'fallback' : rule.reason, info)
+        return
       } catch (err) {
-        this.stats.bypass = Math.max(0, this.stats.bypass - 1)
-        throw err
+        errors.push(`bypass: ${errorMessage(err)}`)
+        this.logger.warn('bypass failed, trying antizapret', { domain: routeKey, error: errorMessage(err) })
+      }
+
+      countFallback()
+      try {
+        const info = await attempt('antizapret', {
+          remember: !rule.forced,
+          reason: rule.mode === 'auto' ? 'fallback-direct-bypass-failed' : `${rule.reason}-bypass-failed-antizapret`,
+        })
+        succeed('antizapret', rule.mode === 'auto' ? 'fallback' : rule.reason, info)
+      } catch (err) {
+        errors.push(`antizapret: ${errorMessage(err)}`)
+        throw new Error(errors.join('; '))
       }
     } catch (err) {
       this.stats.errors++
@@ -297,38 +455,100 @@ export class Router {
    */
   async openBypass(clientSocket, target, initial, key, { remember = false, reason = 'bypass' } = {}) {
     const started = performance.now()
-    if (!this.upstream) throw new Error('byeDPI upstream не настроен')
-    let connected
-    try {
-      connected = await connectViaSocks5({
-        proxyHost: this.upstream.host,
-        proxyPort: this.upstream.port,
-        targetHost: target.host,
-        targetPort: target.port,
-        timeoutMs: this.config.connectTimeoutMs,
-      })
-    } catch (err) {
-      throw new Error(`ByeDPI (${this.upstream.host}:${this.upstream.port}) недоступен: ${errorMessage(err)}`)
+    const selected = this.resolveBypassUpstream ? this.resolveBypassUpstream(key) : null
+    const candidates = []
+    const addCandidate = (host, port, strategy) => {
+      if (!host || !port) return
+      if (candidates.some((c) => c.host === host && c.port === port)) return
+      candidates.push({ host, port, strategy: strategy || null })
     }
+    const cached = this.cache.get(key)
+    if (cached?.mode === 'bypass' && typeof cached.upstream === 'string') {
+      const sep = cached.upstream.lastIndexOf(':')
+      if (sep > 0) {
+        const cachedHost = cached.upstream.slice(0, sep)
+        const cachedPort = Number(cached.upstream.slice(sep + 1))
+        if (cachedHost && Number.isInteger(cachedPort) && cachedPort > 0) {
+          addCandidate(cachedHost, cachedPort, cached.strategy || null)
+        }
+      }
+    }
+    if (selected?.host && selected?.port) addCandidate(selected.host, selected.port, selected.strategy || null)
+    const pool = this.getBypassCandidates ? this.getBypassCandidates(key) : []
+    for (const item of Array.isArray(pool) ? pool : []) {
+      if (item?.strategy && item.host && item.port) addCandidate(item.host, item.port, item.strategy)
+    }
+    if (this.upstream) addCandidate(this.upstream.host, this.upstream.port, null)
+    if (!candidates.length) throw new Error('byeDPI upstream не настроен')
+    const errors = []
+    const probeMs = Math.max(500, Math.min(1500, (this.config.directProbeTimeoutMs || 600) * 2))
+    for (const candidate of candidates) {
+      const upstreamLabel = `${candidate.host}:${candidate.port}`
+      let connected = null
+      try {
+        connected = await connectViaSocks5({
+          proxyHost: candidate.host,
+          proxyPort: candidate.port,
+          targetHost: target.host,
+          targetPort: target.port,
+          timeoutMs: this.config.connectTimeoutMs,
+        })
+        const upstream = connected.socket
+        if (clientSocket.destroyed) {
+          upstream.destroy()
+          throw new Error('клиент закрыл соединение до подключения к ByeDPI')
+        }
+        upstream.write(initial)
+        let firstData = connected.leftover?.length ? connected.leftover : null
+        if (!firstData) firstData = await waitFirstResponse(upstream, probeMs)
+        const changed = !selected || candidate.host !== selected.host || candidate.port !== selected.port || (candidate.strategy || null) !== (selected.strategy || null)
+        if (remember || changed) this.remember(key, 'bypass', reason, { upstream: upstreamLabel, strategy: candidate.strategy || null })
+        const connectMs = Math.round(performance.now() - started)
+        relaySockets(clientSocket, upstream, { toClient: firstData, logger: this.logger, domain: key, route: 'bypass', onClose: null })
+        return { connectMs, upstream: upstreamLabel, strategy: candidate.strategy || null }
+      } catch (err) {
+        if (connected?.socket && !connected.socket.destroyed) connected.socket.destroy()
+        if (clientSocket.destroyed) throw err
+        const message = errorMessage(err)
+        if (candidate.strategy) {
+          this.logger.warn('strategy upstream failed, trying fallback', {
+            domain: key, strategy: candidate.strategy, upstream: upstreamLabel, error: message,
+          })
+        } else {
+          this.logger.debug('bypass upstream failed', { domain: key, upstream: upstreamLabel, error: message })
+        }
+        errors.push(`${candidate.strategy ? `${candidate.strategy} ` : ''}${upstreamLabel}: ${message}`)
+      }
+    }
+    throw new Error(`ByeDPI недоступен: ${errors.join('; ')}`)
+  }
+
+  async openAntizapret(clientSocket, target, initial, key, { remember = false, reason = 'antizapret' } = {}) {
+    if (!this.antizapret) throw new Error('Antizapret не настроен')
+    const started = performance.now()
+    const connected = await this.antizapret.connect(target.host, target.port, {
+      timeoutMs: this.config.connectTimeoutMs,
+    })
     const upstream = connected.socket
     if (clientSocket.destroyed) {
       upstream.destroy()
-      throw new Error('клиент закрыл соединение до подключения к ByeDPI')
+      throw new Error('клиент закрыл соединение до подключения к Antizapret')
     }
     upstream.write(initial)
     if (connected.leftover?.length) clientSocket.write(connected.leftover)
+    const proxy = connected.proxy || 'antizapret'
     if (remember) {
-      this.remember(key, 'bypass', reason, { upstream: `${this.upstream.host}:${this.upstream.port}` })
+      this.remember(key, 'antizapret', reason, { proxy, upstream: proxy })
     }
     const connectMs = Math.round(performance.now() - started)
     relaySockets(clientSocket, upstream, {
       toClient: Buffer.alloc(0),
       logger: this.logger,
       domain: key,
-      route: 'bypass',
+      route: 'antizapret',
       onClose: null,
     })
-    return { connectMs }
+    return { connectMs, proxy, upstream: proxy }
   }
 }
 

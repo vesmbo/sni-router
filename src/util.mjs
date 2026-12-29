@@ -3,7 +3,12 @@ import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
 
-export const VERSION = '0.1.0-alpha.1'
+const PKG = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+export const VERSION = PKG.version
+
+export function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
 
 export function expandHome(p) {
   if (typeof p !== 'string') return p
@@ -12,26 +17,27 @@ export function expandHome(p) {
   return p
 }
 
-export function parseHostPort(value, defaultHost = '127.0.0.1') {
+export function parseHostPort(value, defaultHost = '127.0.0.1', allowZero = false) {
   if (typeof value !== 'string' || !value.trim()) throw new Error('пустой адрес host:port')
   const s = value.trim()
+  const minPort = allowZero ? 0 : 1
   if (s.startsWith('[')) {
     const end = s.indexOf(']')
     if (end < 0 || s[end + 1] !== ':') throw new Error(`неверный адрес: ${value}`)
     const host = s.slice(1, end)
     const port = Number(s.slice(end + 2))
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`неверный порт: ${value}`)
+    if (!Number.isInteger(port) || port < minPort || port > 65535) throw new Error(`неверный порт: ${value}`)
     return { host, port }
   }
   const idx = s.lastIndexOf(':')
   if (idx < 0) {
     const port = Number(s)
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`неверный адрес: ${value}`)
+    if (!Number.isInteger(port) || port < minPort || port > 65535) throw new Error(`неверный адрес: ${value}`)
     return { host: defaultHost, port }
   }
   const host = s.slice(0, idx) || defaultHost
   const port = Number(s.slice(idx + 1))
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`неверный порт: ${value}`)
+  if (!Number.isInteger(port) || port < minPort || port > 65535) throw new Error(`неверный порт: ${value}`)
   return { host, port }
 }
 
@@ -43,8 +49,33 @@ export function normalizeDomain(value) {
   return s
 }
 
+const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/
+
+export function validateDomain(value) {
+  const domain = normalizeDomain(value)
+  if (!domain) throw new Error('пустой домен')
+  if (net.isIP(domain) !== 0) return domain
+  if (domain.length > 253 || !HOSTNAME_RE.test(domain)) throw new Error(`некорректный домен: ${value}`)
+  return domain
+}
+
 export function isIp(host) {
   return net.isIP(String(host || '').replace(/^\[|\]$/g, '')) !== 0
+}
+
+export function advertiseHost(host) {
+  const h = String(host || '127.0.0.1')
+  return h === '0.0.0.0' || h === '::' ? '127.0.0.1' : h
+}
+
+export function formatHostPort(host, port) {
+  const h = String(host || '127.0.0.1')
+  return `${h.includes(':') ? `[${h}]` : h}:${port}`
+}
+
+export function httpBaseFor(config) {
+  const { host, port } = parseHostPort(config.httpListen)
+  return `http://${formatHostPort(advertiseHost(host), port)}`
 }
 
 export function isPrivateHost(rawHost) {
