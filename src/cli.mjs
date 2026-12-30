@@ -1,4 +1,5 @@
 import net from 'node:net'
+import { DEFAULT_ANALYZE_SINCE, DEFAULT_ANALYZE_TOP, buildReport, formatReport, readJournal, validateAnalyzeSince } from './analyzer.mjs'
 import { AntizapretProxy } from './antizapret.mjs'
 import { CiadpiManager } from './ciadpi.mjs'
 import { StrategyManager } from './strategy-manager.mjs'
@@ -9,7 +10,7 @@ import { Router } from './router.mjs'
 import { runStrategyTest } from './tester.mjs'
 import { createLogger, errorMessage, formatHostPort, httpBaseFor, normalizeDomain, validateDomain, VERSION, writeJsonAtomic } from './util.mjs'
 
-const BOOLEAN_FLAGS = new Set(['json', 'all', 'no-manage', 'no-scan', 'help', 'apply-best', 'url', 'version'])
+const BOOLEAN_FLAGS = new Set(['json', 'all', 'no-manage', 'no-scan', 'no-log', 'help', 'apply-best', 'url', 'version'])
 
 export function parseArgs(argv) {
   const positionals = []
@@ -69,6 +70,7 @@ function printHelp() {
                  [--timeout 4] [--delay 500] [--requests 1] [--ciadpi PATH]
                  [--apply-best] [--json]
   sni-router status [--json]
+  sni-router analyze [--since 24h] [--top 10] [--json] [--no-log]
   sni-router set <domain> <auto|direct|bypass|antizapret>
   sni-router recheck [domain]
   sni-router antizapret [status|refresh] [--json]
@@ -80,6 +82,9 @@ function printHelp() {
   daemon     запустить SOCKS5-роутер, PAC/API HTTP-сервер, управляемый ciadpi и Antizapret fallback
   test       подобрать стратегию ByeDPI: проверяет домены через каждый профиль
   status     показать состояние демона, кэш доменов и последние маршруты
+  analyze    разобрать работу демона и журнал: маршруты, проблемные домены, стратегии, ошибки
+             --since <24h|7d|YYYY-MM-DD> период журнала, --top N — размер таблиц,
+             --no-log — только /status без журнала, --json — машиночитаемый отчёт
   set        закрепить домен: auto (авто), direct (напрямую), bypass (через ByeDPI), antizapret (через HTTP-прокси из PAC)
   recheck    сбросить кэш домена (или всего кэша), чтобы перепроверить direct
   antizapret показать состояние Antizapret fallback, обновить PAC-прокси или добавить домены
@@ -379,6 +384,46 @@ async function cmdStatus(flags) {
   }
 }
 
+async function cmdAnalyze(flags) {
+  const config = await loadConfig()
+  const base = apiBaseFromConfig(config)
+  const top = numberFlag(flags.top, 'top', DEFAULT_ANALYZE_TOP, { min: 1, integer: true })
+  const since = validateAnalyzeSince(flags.since === undefined ? DEFAULT_ANALYZE_SINCE : flags.since)
+  let status
+  try {
+    status = await fetchJson(`${base}/status`)
+  } catch (err) {
+    console.error(`Демон sni-router не отвечает на ${base}: ${errorMessage(err)}`)
+    console.error('Запустите: sni-router daemon')
+    process.exitCode = 1
+    return
+  }
+  let antizapret = null
+  try {
+    antizapret = await fetchJson(`${base}/antizapret`)
+  } catch {
+    antizapret = status.antizapret || null
+  }
+  let strategyState = null
+  try {
+    strategyState = await fetchJson(`${base}/strategy-state`)
+  } catch {
+    strategyState = status.strategyManager || null
+  }
+  let log
+  if (flags['no-log']) {
+    log = { available: false, skipped: true, error: null, text: '' }
+  } else {
+    log = readJournal({ since })
+  }
+  const report = buildReport({ status, antizapret, strategyState, log, since, top })
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2))
+    return
+  }
+  console.log(formatReport(report, { top }))
+}
+
 function isConnectionRefused(err) {
   const codes = new Set(['ECONNREFUSED'])
   const seen = new Set()
@@ -607,6 +652,9 @@ export async function main(argv) {
       break
     case 'status':
       await cmdStatus(flags)
+      break
+    case 'analyze':
+      await cmdAnalyze(flags)
       break
     case 'set':
       await cmdSet(flags, rest)

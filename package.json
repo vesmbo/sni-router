@@ -1,6 +1,6 @@
 {
   "name": "sni-router",
-  "version": "0.2.0-alpha.1",
+  "version": "0.2.0-alpha.2",
   "description": "Локальный SOCKS5-роутер direct/bypass/antizapret для обхода SNI-DPI: ByeDPI, пул стратегий, Antizapret fallback, добавление сайтов в Antizapret и Chrome-расширение",
   "type": "module",
   "engines": {

@@ -1,8 +1,12 @@
-# sni-router — альфа 0.2.0-alpha.1
+# sni-router — альфа 0.2.0-alpha.2
 
 > **Статус: ранняя альфа.** API, формат конфигурации и поведение могут меняться без обратной совместимости. Используйте на свой риск.
 
 Умный локальный SOCKS5-роутер для обхода SNI-DPI без VPN и без подмены сертификатов.
+
+## Что нового в 0.2.0-alpha.2
+
+- **Анализатор работы `sni-router analyze`**: сводный отчёт по демону, маршрутам, проблемным доменам, стратегиям пула, Antizapret и ошибкам за период из `/status`, `/antizapret`, `/strategy-state` и журнала systemd. Поддерживаются `--since`, `--top`, `--no-log` и `--json`.
 
 ## Что нового в 0.2.0-alpha.1
 
@@ -290,6 +294,7 @@ omarchy bar put vesmbo.snirouter --section right   # если ещё не на �
 | `sni-router daemon [--no-manage]` | Запустить SOCKS5-роутер, HTTP API/PAC и управляемый `ciadpi`. `--no-manage`: не запускать `ciadpi`, использовать уже слушающий upstream. |
 | `sni-router test [--domains a,b \| --group youtube] [--strategies a,b] [--timeout 4] [--delay 500] [--requests 1] [--ciadpi PATH] [--apply-best] [--json]` | Подобрать стратегию ByeDPI. Результат сохраняется в `~/.config/sni-router/last-test.json`; `--apply-best` записывает args лучшей стратегии в конфиг. |
 | `sni-router status [--json]` | Показать состояние демона, статистику, кэш доменов и последние подключения. |
+| `sni-router analyze [--since 24h] [--top 10] [--json] [--no-log]` | Разобрать работу демона и журнал: маршруты, проблемные домены, стратегии, Antizapret и ошибки за период. `--since` — относительный период (`30m`, `2h`, `7d`) или дата; `--top` — размер таблиц; `--no-log` — только `/status` без журнала; `--json` — машиночитаемый отчёт. |
 | `sni-router set <domain> <auto\|direct\|bypass\|antizapret>` | Закрепить правило: `bypass` — всегда через ByeDPI, `direct` — всегда напрямую, `antizapret` — всегда через HTTP-прокси Antizapret, `auto` — снять закрепление и сбросить кэш. Работает и при остановленном демоне (сохраняет в конфиг). |
 | `sni-router recheck [domain]` | Сбросить кэш домена (или всего кэша), чтобы перепроверить direct. |
 | `sni-router antizapret [status\|refresh] [--json]` | Показать состояние Antizapret fallback или принудительно обновить прокси из PAC. |
@@ -299,6 +304,39 @@ omarchy bar put vesmbo.snirouter --section right   # если ещё не на �
 | `sni-router --version`, `sni-router --help` | Версия и справка. |
 
 Команда `daemon` также доступна под алиасом `run`.
+
+### Анализ работы роутера
+
+```bash
+# отчёт за последние 24 часа (по умолчанию)
+sni-router analyze
+
+# только последние 2 часа, топ-5 в таблицах
+sni-router analyze --since 2h --top 5
+
+# без чтения журнала (только /status, /antizapret, /strategy-state)
+sni-router analyze --no-log
+
+# машиночитаемый отчёт для скриптов
+sni-router analyze --since 7d --json | jq '{routes, problems: .problems[:3]}'
+```
+
+Анализатор собирает данные из HTTP API демона и журнала
+`journalctl --user -u sni-router` за указанный период (`--since 24h` по
+умолчанию; относительный период переводится в формат `journalctl`, например
+`2h` → `2 hours ago`). В отчёте:
+
+- **Демон** — версия, uptime, адреса SOCKS5/API/PAC, ByeDPI, Antizapret, пул стратегий;
+- **Маршруты** — счётчики `/status` (`direct`, `bypass`, `antizapret`, fallback, ошибки, кэш) и итоги по журналу;
+- **Проблемные домены** — домены с ошибками, fallback или сбоями стратегий: попытки, последний маршрут/стратегия, число ошибок и последняя причина;
+- **Стратегии** — назначенные домены, успехи/ошибки из журнала и статус (`работает, назначена`, `есть сбои`, `не отвечает`, `не слушает`, `нет в пуле`);
+- **Antizapret** — прокси из PAC, время обновления, маршруты и отказы;
+- **Ошибки за период** — категории сбоев (таймауты ByeDPI/direct, SOCKS5, Antizapret CONNECT 403 и др.);
+- **Последние события** — последние подключения из `/status`.
+
+Журнал читается с ограничением 50 000 последних строк; при достижении лимита
+это указывается в шапке. Если демон недоступен или журнал не читается,
+команда сообщает об этом явно, а не показывает пустые таблицы как норму.
 
 ### Быстрое добавление доменов в Antizapret
 
@@ -532,7 +570,8 @@ node --test test/*.test.mjs
 sni-router/
 ├── bin/sni-router.mjs      # точка входа CLI
 ├── src/
-│   ├── cli.mjs             # команды daemon/test/status/set/recheck/antizapret/pac/config
+│   ├── cli.mjs             # команды daemon/test/status/analyze/set/recheck/antizapret/pac/config
+│   ├── analyzer.mjs        # анализатор работы: журнал, агрегация, текстовый отчёт
 │   ├── config.mjs          # конфиг, default-стратегии, валидация
 │   ├── router.mjs          # SOCKS5-роутер, direct/bypass/antizapret, кэш доменов
 │   ├── antizapret.mjs      # Antizapret fallback: PAC и HTTP CONNECT-прокси
